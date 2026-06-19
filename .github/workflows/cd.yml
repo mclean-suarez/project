@@ -1,0 +1,76 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: deploy-lambda
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
+      FUNCTION_NAME: ${{ secrets.LAMBDA_FUNCTION_NAME }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: ${{ runner.os }}-pip-
+
+      - name: Package Lambda
+        run: |
+          pip install -r requirements.txt -t package/
+          cp *.py package/
+          cd package && zip -r ../deploy.zip . && cd ..
+
+      - name: Deploy function code
+        run: |
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --zip-file fileb://deploy.zip
+          aws lambda wait function-updated \
+            --function-name "$FUNCTION_NAME"
+
+      - name: Sync configuration
+        run: |
+          aws lambda update-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --handler lambda_handler.handler \
+            --environment "Variables={ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}}"
+          aws lambda wait function-updated \
+            --function-name "$FUNCTION_NAME"
+
+      - name: Health check
+        run: |
+          aws lambda invoke \
+            --function-name "$FUNCTION_NAME" \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{"type":"health"}' \
+            response.json
+          python -c "
+          import json, sys
+          r = json.load(open('response.json'))
+          if r.get('statusCode') != 200:
+              print('Health check failed:', r)
+              sys.exit(1)
+          print('Health check passed:', r)
+          "

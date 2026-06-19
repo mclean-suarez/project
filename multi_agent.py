@@ -1,3 +1,4 @@
+import argparse
 import json
 import anthropic
 from dotenv import load_dotenv
@@ -6,6 +7,7 @@ load_dotenv()
 
 client = anthropic.Anthropic()
 MODEL = "claude-haiku-4-5"
+_quiet = False
 
 # ---------------------------------------------------------------------------
 # Subagent: order lookup
@@ -356,29 +358,29 @@ sub_coordinator_tools = [
 
 def _dispatch_subagent(name: str, input: dict) -> str:
     if name == "delegate_order_lookup":
-        print(f"  [sub-coord]    → order_agent(order_id={input['order_id']!r})")
+        if not _quiet: print(f"  [sub-coord]    → order_agent(order_id={input['order_id']!r})")
         result = order_agent(input["order_id"])
-        print(f"  [order_agent]  ← {result[:80]}...")
+        if not _quiet: print(f"  [order_agent]  ← {result[:80]}...")
         return result
     if name == "delegate_calculation":
-        print(f"  [sub-coord]    → calc_agent(expression={input['expression']!r})")
+        if not _quiet: print(f"  [sub-coord]    → calc_agent(expression={input['expression']!r})")
         result = calc_agent(input["expression"])
-        print(f"  [calc_agent]   ← {result}")
+        if not _quiet: print(f"  [calc_agent]   ← {result}")
         return result
     if name == "delegate_product_lookup":
-        print(f"  [sub-coord]    → product_agent(sku={input['sku']!r})")
+        if not _quiet: print(f"  [sub-coord]    → product_agent(sku={input['sku']!r})")
         result = product_agent(input["sku"])
-        print(f"  [product_agent] ← {result[:80]}...")
+        if not _quiet: print(f"  [product_agent] ← {result[:80]}...")
         return result
     if name == "delegate_customer_lookup":
-        print(f"  [sub-coord]    → customer_agent(customer_id={input['customer_id']!r})")
+        if not _quiet: print(f"  [sub-coord]    → customer_agent(customer_id={input['customer_id']!r})")
         result = customer_agent(input["customer_id"])
-        print(f"  [customer_agent] ← {result[:80]}...")
+        if not _quiet: print(f"  [customer_agent] ← {result[:80]}...")
         return result
     if name == "delegate_return_lookup":
-        print(f"  [sub-coord]    → returns_agent(return_id={input['return_id']!r})")
+        if not _quiet: print(f"  [sub-coord]    → returns_agent(return_id={input['return_id']!r})")
         result = returns_agent(input["return_id"])
-        print(f"  [returns_agent] ← {result[:80]}...")
+        if not _quiet: print(f"  [returns_agent] ← {result[:80]}...")
         return result
     return f"Unknown tool: {name}"
 
@@ -441,9 +443,9 @@ coordinator_tools = [
 
 def _dispatch_sub_coordinator(name: str, input: dict) -> str:
     if name == "delegate_to_sub_coordinator":
-        print(f"  [coordinator]  → sub_coordinator({input['task'][:60]!r}...)")
+        if not _quiet: print(f"  [coordinator]  → sub_coordinator({input['task'][:60]!r}...)")
         result = sub_coordinator_agent(input["task"])
-        print(f"  [sub-coord]    ← {result[:80]}...")
+        if not _quiet: print(f"  [sub-coord]    ← {result[:80]}...")
         return result
     return f"Unknown tool: {name}"
 
@@ -455,11 +457,7 @@ def coordinator_agent(user_message: str) -> str:
         resp = client.messages.create(
             model=MODEL,
             max_tokens=4096,
-            system=(
-                "You are a coordinator. For requests requiring order lookups or "
-                "calculations, delegate to the sub-coordinator tool. "
-                "For simple conversational questions answer directly without delegating."
-            ),
+            system=_COORDINATOR_SYSTEM,
             tools=coordinator_tools,
             messages=messages,
         )
@@ -482,13 +480,67 @@ def coordinator_agent(user_message: str) -> str:
             messages.append({"role": "user", "content": results})
 
 
+_COORDINATOR_SYSTEM = (
+    "You are a coordinator. For requests requiring order lookups or "
+    "calculations, delegate to the sub-coordinator tool. "
+    "For simple conversational questions answer directly without delegating."
+)
+
+
+def coordinator_agent_stream(user_message: str) -> str:
+    messages = [{"role": "user", "content": user_message}]
+    while True:
+        with client.messages.stream(
+            model=MODEL,
+            max_tokens=4096,
+            system=_COORDINATOR_SYSTEM,
+            tools=coordinator_tools,
+            messages=messages,
+        ) as stream:
+            for event in stream:
+                if event.type == "content_block_delta" and event.delta.type == "text_delta":
+                    print(json.dumps({"type": "text_delta", "text": event.delta.text}), flush=True)
+            final = stream.get_final_message()
+
+        messages.append({"role": "assistant", "content": final.content})
+
+        if final.stop_reason == "end_turn":
+            answer = next(b.text for b in final.content if b.type == "text")
+            print(json.dumps({"type": "done", "answer": answer}), flush=True)
+            return answer
+
+        if final.stop_reason == "tool_use":
+            results = []
+            for b in final.content:
+                if b.type == "tool_use":
+                    print(json.dumps({"type": "delegation", "tool": b.name, "input": b.input}), flush=True)
+                    result = _dispatch_sub_coordinator(b.name, b.input)
+                    print(json.dumps({"type": "delegation_result", "tool": b.name, "result": result[:300]}), flush=True)
+                    results.append({"type": "tool_result", "tool_use_id": b.id, "content": result})
+            messages.append({"role": "user", "content": results})
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Multi-agent hierarchy demo")
+    parser.add_argument("--format", choices=["text", "json", "stream-json"], default="text", dest="fmt")
+    args = parser.parse_args()
+
     query = (
         "What's the status of order 12345? "
         "Also, what is the total amount to be paid if the item costs 250 and shipping is 35? "
         "Get details for product SKU-002, look up customer CUST-001, "
         "and check the status of return RET-002."
     )
-    print(f"User: {query}\n")
-    answer = coordinator_agent(query)
-    print(f"\nAssistant: {answer}")
+
+    if args.fmt == "stream-json":
+        _quiet = True
+        print(json.dumps({"type": "query", "text": query}), flush=True)
+        coordinator_agent_stream(query)
+    elif args.fmt == "json":
+        _quiet = True
+        answer = coordinator_agent(query)
+        print(json.dumps({"query": query, "answer": answer}, indent=2))
+    else:
+        print(f"User: {query}\n")
+        answer = coordinator_agent(query)
+        print(f"\nAssistant: {answer}")
